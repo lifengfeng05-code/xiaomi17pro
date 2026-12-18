@@ -1,0 +1,42 @@
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1862,6 +1862,39 @@
+ 	int kr = 0;
+ 	int create_corpse = FALSE;
+ 
++#if defined(PANDORA)
++	/* Observe every SpringBoard exit, including non-crash terminations. */
++	if (strncmp(p->p_comm, "SpringBoard", sizeof(p->p_comm)) == 0) {
++		os_reason_t reason = p->p_exit_reason;
++		printf("PANDORA SB EXIT: pid %d rv 0x%x signal %d status %d",
++		    proc_getpid(p), rv, WIFSIGNALED(rv) ? WTERMSIG(rv) : 0,
++		    WIFEXITED(rv) ? WEXITSTATUS(rv) : -1);
++		if (reason != OS_REASON_NULL) {
++			const char *desc = exit_reason_get_string_desc(reason);
++			printf(" reason ns %u code 0x%llx flags 0x%x desc %.160s\n",
++			    reason->osr_namespace, reason->osr_code, reason->osr_flags,
++			    desc != NULL ? desc : "(none)");
++		} else {
++			printf(" reason none\n");
++		}
++	}
++	if (strncmp(p->p_comm, "Preferences", sizeof(p->p_comm)) == 0 ||
++	    strncmp(p->p_comm, "wifid", sizeof(p->p_comm)) == 0) {
++		os_reason_t reason = p->p_exit_reason;
++		printf("PANDORA UI EXIT: %s pid %d rv 0x%x signal %d status %d",
++		    p->p_comm, proc_getpid(p), rv, WIFSIGNALED(rv) ? WTERMSIG(rv) : 0,
++		    WIFEXITED(rv) ? WEXITSTATUS(rv) : -1);
++		if (reason != OS_REASON_NULL) {
++			const char *desc = exit_reason_get_string_desc(reason);
++			printf(" reason ns %u code 0x%llx flags 0x%x desc %.160s\n",
++			    reason->osr_namespace, reason->osr_code, reason->osr_flags, desc != NULL ? desc : "(none)");
++		} else {
++			printf(" reason none\n");
++		}
++	}
++#endif
++
++
+ 	if (p->p_crash_behavior != 0 || p == initproc) {
+ 		proc_handle_critical_exit(p, rv);
+ 	}

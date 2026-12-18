@@ -1,0 +1,20 @@
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -4970,6 +4970,17 @@
+ 	uint32_t ecluster_count = ml_get_cluster_number_type(CLUSTER_TYPE_E);
+ 	uint32_t pcluster_count = ml_get_cluster_number_type(CLUSTER_TYPE_P);
+ 
++#if defined(PANDORA)
++	/* PANDORA may expose all CPUs as SMP when the device tree has no E/P tags. */
++	if (ecpu_count == 0 && pcpu_count == 0) {
++		uint32_t smp_count = ml_get_cpu_number_type(CLUSTER_TYPE_SMP, false, false);
++		if (smp_count != 0) {
++			return (options & QOS_PARALLELISM_CLUSTER_SHARED_RESOURCE) ?
++			       ml_get_cluster_number_type(CLUSTER_TYPE_SMP) : smp_count;
++		}
++	}
++#endif
++
+ 	if (options & QOS_PARALLELISM_REALTIME) {
+ 		/* For realtime threads on AMP, we would want them
+ 		 * to limit the width to just the P-cores since we

@@ -6,7 +6,9 @@
 
 项目还在实验阶段，不适合日常使用。仓库里是内核补丁、驱动源码和工具，iOS 系统和手机固件用的是你自己的 IPSW 和手机。
 
-2026-10-30 起原作者停止开发，这个仓库只读归档。之后由 yechenan 在 [yechenan/data-a-live](https://github.com/yechenan/data-a-live) 继续。接手要看的说明在 [HANDOFF.md](HANDOFF.md)。
+2026-10-30 起原作者停止开发，原版归档。之后由 yechenan 在 [yechenan/data-a-live](https://github.com/yechenan/data-a-live) 继续。本仓库保存后续 Pandora 实验记录。原作者阶段的交接在 [HANDOFF.md](HANDOFF.md)。
+
+**2026-12-18 更新**：临时启动已出现欢迎界面并曾进入桌面。Wi-Fi 已能扫描，开放网络曾关联并取得 IPv4；带密码网络的完整握手尚未通过。SpringBoard 在使用应用后出现退出，随后 Metal 缓存报空间不足。背屏仍显示小米 LOGO。详见 [当前进度](docs/PORTING-STATUS-2026-12-18.md)、[修复方法](docs/PORTING-FIXES-2026-12-18.md)、[Wi-Fi 源码快照](porting/pandora/off111v/README.md)及[排查工具](porting/pandora/tools/README.md)。下表保留 2026-10-28 原作者阶段的记录。
 
 ## 现在的状态
 

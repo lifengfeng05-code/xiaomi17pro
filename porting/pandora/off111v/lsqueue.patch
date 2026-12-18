@@ -1,0 +1,229 @@
+--- a/osfmk/arm/pandora_prof.c
++++ b/osfmk/arm/pandora_prof.c
+@@ -486,6 +486,155 @@
+ 	return n;
+ }
+ 
++/* Read-only, version-specific LaunchServices queue probe. No memory is written. */
++typedef int (*ls76_read_fn)(void *, uint64_t, void *, size_t);
++struct ls76_chain_item {
++    uint64_t queue, target, state, label, head, tail, vtable;
++};
++struct ls76_result {
++    unsigned chain_count;
++    struct ls76_chain_item chain[3];
++    uint64_t object, queue, label, state_candidate, head_candidate, tail_candidate;
++    unsigned label_offset, node_valid;
++    uint64_t node_word0, node_next, node_func_candidate, node_ctxt_candidate;
++    unsigned block_valid;
++    uint64_t node_link, wrapper_invoke, inner_block, inner_invoke;
++};
++
++static int
++ls76_user_range(uint64_t address, size_t size)
++{
++    return address >= 0x1000 && address <= 0x00007fffffffffffULL - size;
++}
++
++static int
++ls76_probe(void *ctx, ls76_read_fn readfn, uint64_t caller_fp, struct ls76_result *out)
++{
++    static const char prefix[] = "com.apple.launchservices.prefs-";
++    uint64_t object, queue, words[12];
++    char label[sizeof(prefix) - 1];
++    if ((caller_fp & 7) || caller_fp < 0x58 ||
++        !ls76_user_range(caller_fp - 0x58, sizeof(object)) ||
++        !readfn(ctx, caller_fp - 0x58, &object, sizeof(object)) ||
++        (object & 7) || !ls76_user_range(object, 0x18 + sizeof(queue)) ||
++        !readfn(ctx, object + 0x18, &queue, sizeof(queue)) ||
++        (queue & 7) || !ls76_user_range(queue, 0x70) ||
++        !readfn(ctx, queue, words, sizeof(words))) {
++        return 0;
++    }
++    /* Target dispatch_queue_get_label reads +0x48. Target dispatch_sync_f
++     * atomically updates +0x38. The state bit meanings remain unverified. */
++    const unsigned i = 9;
++    if (!ls76_user_range(words[i], sizeof(label)) ||
++        !readfn(ctx, words[i], label, sizeof(label)) ||
++        memcmp(label, prefix, sizeof(label)) != 0) {
++        return 0;
++    }
++    uint64_t head;
++    if (!readfn(ctx, queue + 0x68, &head, sizeof(head))) {
++        return 0;
++    }
++    out->object = object;
++    out->queue = queue;
++    out->label = words[i];
++    out->label_offset = i * sizeof(uint64_t);
++    out->state_candidate = words[i - 2];
++    /* Queue disposal writes 0x200 to +0x30 and +0x68. The current Apple
++     * source names the corresponding fields tail and head. */
++    out->tail_candidate = words[0x30 / 8];
++    out->head_candidate = head;
++    /* Target cache dispatch_async_f stores the function and context at +0x20
++     * and +0x28. The head may be a different object. Preserve raw candidates. */
++    uint64_t node[6];
++    if (!(head & 7) && ls76_user_range(head, sizeof(node)) &&
++        readfn(ctx, head, node, sizeof(node))) {
++        out->node_valid = 1;
++        out->node_word0 = node[0];
++        out->node_next = node[1];
++        out->node_func_candidate = node[4];
++        out->node_ctxt_candidate = node[5];
++        out->node_link = node[2];
++        /* Target libdispatch's block wrapper checks magic at +0x20 and
++         * loads its inner block from +0x48. Treat this as a candidate only. */
++        uint64_t block[10], invoke;
++        if (node[0] < 0x1000 && (node[0] & 0x110) == 0x110 &&
++            !(node[5] & 7) && ls76_user_range(node[5], sizeof(block)) &&
++            readfn(ctx, node[5], block, sizeof(block)) && block[4] == 0xd159b10c &&
++            !(block[9] & 7) && ls76_user_range(block[9], 0x18) &&
++            readfn(ctx, block[9] + 0x10, &invoke, sizeof(invoke))) {
++            out->block_valid = 1;
++            out->wrapper_invoke = block[2];
++            out->inner_block = block[9];
++            out->inner_invoke = invoke;
++        }
++    }
++    /* Target queues are candidates. Stop on invalid pointers, cycles, or
++     * the first unreadable object. No target or task is modified. */
++    uint64_t q = words[3];
++    for (unsigned n = 0; n < 3; n++) {
++        uint64_t qw[14];
++        if ((q & 7) || !ls76_user_range(q, sizeof(qw)) || q == queue)
++            break;
++        unsigned seen = 0;
++        for (unsigned j = 0; j < n; j++)
++            if (out->chain[j].queue == q) seen = 1;
++        if (seen || !readfn(ctx, q, qw, sizeof(qw))) break;
++        struct ls76_chain_item *item = &out->chain[n];
++        item->queue = q;
++        item->vtable = qw[0];
++        item->target = qw[3];
++        item->state = qw[7];
++        item->label = qw[9];
++        item->tail = qw[6];
++        item->head = qw[13];
++        out->chain_count++;
++        q = item->target;
++    }
++    return 1;
++}
++
++struct ls76_wait_result {
++    uint64_t context, target, top_queue, function;
++    uint32_t wait_word, port_candidate;
++};
++
++/* The matched wait helper saves its caller's x19 at fp-8. The caller uses
++ * x19 for the sync context. All reads are bounded and read-only. */
++static int
++ls76_wait_probe(void *map, ls76_read_fn readfn, uint64_t fp, struct ls76_wait_result *out)
++{
++    static const char prefix[] = "com.apple.launchservices.prefs-";
++    uint64_t context, words[8], label;
++    char text[sizeof(prefix) - 1];
++    if ((fp & 7) || fp < 8 || !ls76_user_range(fp - 8, sizeof(context)) ||
++        !readfn(map, fp - 8, &context, sizeof(context)) || (context & 7) ||
++        context <= fp || context - fp > 0x10000 ||
++        !ls76_user_range(context, 0x30 + sizeof(words)) ||
++        !readfn(map, context + 0x30, words, sizeof(words))) {
++        return 0;
++    }
++    uint64_t queue = words[1];
++    if ((queue & 7) || !ls76_user_range(queue, 0x48 + sizeof(label)) ||
++        !readfn(map, queue + 0x48, &label, sizeof(label)) ||
++        !ls76_user_range(label, sizeof(text)) ||
++        !readfn(map, label, text, sizeof(text)) || memcmp(text, prefix, sizeof(text)) != 0) {
++        return 0;
++    }
++    out->context = context;
++    out->target = words[0];
++    out->top_queue = queue;
++    out->function = words[2];
++    out->wait_word = (uint32_t)words[6];
++    out->port_candidate = (uint32_t)(words[6] >> 32);
++    return 1;
++}
++
++static int
++ls76_kernel_read(void *ctx, uint64_t address, void *out, size_t size)
++{
++    return vm_map_read_user((vm_map_t)ctx, address, out, size) == KERN_SUCCESS;
++}
++
+ static void
+ pstacks_dump(task_t task, const char *name)
+ {
+@@ -501,6 +650,18 @@
+ 	}
+ 	task_unlock(task);
+ 	vm_map_t map = get_task_map_reference(task);
++	uint64_t ls76_slide = 0;
++	int ls76_enabled = 0;
++	if (strcmp(name, "lsd") == 0 && map != VM_MAP_NULL) {
++		(void)PE_parse_boot_argn("pandora_lsqueue", &ls76_enabled, sizeof(ls76_enabled));
++		struct user64_dyld_all_image_infos infos;
++		if (ls76_enabled && (task->all_image_info_addr == 0 ||
++		    vm_map_read_user(map, task->all_image_info_addr, &infos, sizeof(infos)) != KERN_SUCCESS)) {
++			ls76_enabled = 0;
++		} else if (ls76_enabled) {
++			ls76_slide = infos.sharedCacheSlide;
++		}
++	}
+ 	const int pid = task_pid(task);
+ 	printf("PANDORA STACKS %s[%d]: %u threads, main binary at %#llx\n", name, pid, count,
+ 	    (unsigned long long)task->mach_header_vm_address);
+@@ -526,6 +687,51 @@
+ 			if (vm_map_read_user(map, fp, rec, sizeof(rec)) != KERN_SUCCESS || rec[1] == 0) {
+ 				break;
+ 			}
++			/* Match the return from the wait helper into the sync slow path. */
++			if (ls76_enabled && rec[0] > fp && rec[1] == 0x18db7acfcULL + ls76_slide) {
++				struct ls76_wait_result w = {0};
++				if (ls76_wait_probe(map, ls76_kernel_read, fp, &w)) {
++					printf("PANDORA LSWAIT lsd[%d] tid %llu ctx %#llx target %#llx top %#llx func %#llx gate %#x port_candidate %#x\n",
++					    pid, thread_tid(th), (unsigned long long)w.context, (unsigned long long)w.target,
++					    (unsigned long long)w.top_queue, (unsigned long long)w.function,
++					    w.wait_word, w.port_candidate);
++				} else {
++					printf("PANDORA LSWAIT lsd[%d] tid %llu no validated context\n", pid, thread_tid(th));
++				}
++			}
++			/* OFF63/68/69 CoreServices cache only. The caller frame retains
++			 * the object at fp-0x58 at this specific return PC. */
++			if (ls76_enabled && rec[0] > fp && rec[1] == 0x181cd6f90ULL + ls76_slide) {
++				struct ls76_result result = {0};
++				if (ls76_probe(map, ls76_kernel_read, rec[0], &result)) {
++					printf("PANDORA LSQUEUE lsd[%d] tid %llu object %#llx queue %#llx label %#llx offset %#x state_candidate %#llx head_candidate %#llx tail_candidate %#llx\n",
++					    pid, thread_tid(th), (unsigned long long)result.object, (unsigned long long)result.queue,
++					    (unsigned long long)result.label, result.label_offset, (unsigned long long)result.state_candidate,
++					    (unsigned long long)result.head_candidate, (unsigned long long)result.tail_candidate);
++					for (unsigned i = 0; i < result.chain_count; i++) {
++                        struct ls76_chain_item *c = &result.chain[i];
++                        printf("PANDORA LSCHAIN lsd[%d] tid %llu depth %u queue %#llx target %#llx state %#llx label %#llx head %#llx tail %#llx vtable %#llx\n",
++                            pid, thread_tid(th), i + 1, (unsigned long long)c->queue,
++                            (unsigned long long)c->target, (unsigned long long)c->state,
++                            (unsigned long long)c->label, (unsigned long long)c->head,
++                            (unsigned long long)c->tail, (unsigned long long)c->vtable);
++                    }
++                    if (result.node_valid) {
++						printf("PANDORA LSNODE lsd[%d] tid %llu head %#llx word0 %#llx word8 %#llx link_candidate %#llx func_candidate %#llx ctxt_candidate %#llx\n",
++						    pid, thread_tid(th), (unsigned long long)result.head_candidate,
++						    (unsigned long long)result.node_word0, (unsigned long long)result.node_next, (unsigned long long)result.node_link,
++						    (unsigned long long)result.node_func_candidate, (unsigned long long)result.node_ctxt_candidate);
++                        if (result.block_valid) {
++                            printf("PANDORA LSBLOCK lsd[%d] tid %llu wrapper %#llx wrapper_invoke %#llx inner %#llx inner_invoke %#llx\n",
++                                pid, thread_tid(th), (unsigned long long)result.node_ctxt_candidate,
++                                (unsigned long long)result.wrapper_invoke, (unsigned long long)result.inner_block,
++                                (unsigned long long)result.inner_invoke);
++                        }
++					}
++				} else {
++					printf("PANDORA LSQUEUE lsd[%d] tid %llu no validated label\n", pid, thread_tid(th));
++				}
++			}
+ 			if (d % 8 == 0) {
+ 				if (n != 0) {
+ 					printf("%s\n", line);
